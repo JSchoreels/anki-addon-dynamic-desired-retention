@@ -79,6 +79,39 @@ class _FieldTextParser(HTMLParser):
             self.parts.append(text)
 
 
+class _MatchReads:
+    """Share reads within one evaluation, never across collection changes."""
+
+    def __init__(self, collection: SearchCollection, cards: Sequence[Card]) -> None:
+        self.collection = collection
+        self.cards = {card.id: card for card in cards}
+        self.card_notes: dict[int, object] = {}
+        self.notes: dict[tuple[str, int], object] = {}
+
+    def note(self, card: Card) -> object:
+        if card.id in self.card_notes:
+            return self.card_notes[card.id]
+        note_id = getattr(card, "nid", None)
+        key = ("note", note_id) if isinstance(note_id, int) else None
+        if key is not None and key in self.notes:
+            note = self.notes[key]
+        else:
+            note = card.note()
+        if note is not None:
+            self.card_notes[card.id] = note
+            self.notes[_note_identity(note)] = note
+        return note
+
+    def note_for_card_id(self, card_id: int) -> object:
+        if card_id in self.card_notes:
+            return self.card_notes[card_id]
+        card = self.cards.get(card_id)
+        if card is None:
+            card = self.collection.get_card(card_id)
+            self.cards[card_id] = card
+        return self.note(card)
+
+
 class DesiredRetentionMatcher:
     def __init__(
         self,
@@ -91,6 +124,9 @@ class DesiredRetentionMatcher:
         self._field_rules = field_rules
         self._grade_rules = grade_rules or []
         self._logger = logger
+        self._numeric_rule_cache: dict[
+            int, tuple[list[_NumericThreshold], _NumericThreshold | None]
+        ] = {}
         self._relative_population_cache: dict[tuple[int, int], list[float] | None] = {}
         self._field_rule_search_cache: dict[
             tuple[int, int, str], set[int] | None
@@ -160,9 +196,10 @@ class DesiredRetentionMatcher:
                     details=rule.query,
                 )
 
+        reads = _MatchReads(collection, [card])
         for index, rule in enumerate(self._field_rules):
             match = self._match_field_rule(
-                collection, card, rule, index
+                collection, card, rule, index, reads=reads
             )
             if match is not None:
                 self._logger.debug(
@@ -202,8 +239,9 @@ class DesiredRetentionMatcher:
         collection: SearchCollection,
         cards: Sequence[Card],
     ) -> dict[int, DesiredRetentionMatch]:
+        reads = _MatchReads(collection, cards)
         matches: dict[int, DesiredRetentionMatch] = {}
-        cards_by_id = {card.id: card for card in cards}
+        cards_by_id = reads.cards
         unmatched_card_ids = set(cards_by_id)
 
         for index, rule in enumerate(self._rules):
@@ -239,6 +277,7 @@ class DesiredRetentionMatcher:
                     cards_by_id[card_id],
                     rule,
                     index,
+                    reads=reads,
                     bulk_skips=bulk_skips,
                 )
                 if field_match is None:
@@ -314,6 +353,7 @@ class DesiredRetentionMatcher:
         rule: FieldRule,
         index: int,
         *,
+        reads: _MatchReads,
         bulk_skips: _FieldRuleBulkSkips | None = None,
     ) -> FieldRuleMatch | None:
         if rule.scope_query and not self._matches_field_rule_scope(
@@ -327,7 +367,7 @@ class DesiredRetentionMatcher:
             return None
 
         try:
-            note = card.note()
+            note = reads.note(card)
         except Exception:
             self._logger.exception(
                 "field rule %s note read failed for card %s", index, card.id
@@ -370,6 +410,7 @@ class DesiredRetentionMatcher:
             rule,
             index,
             card.id,
+            reads=reads,
             bulk_skips=bulk_skips,
         )
 
@@ -442,6 +483,7 @@ class DesiredRetentionMatcher:
         index: int,
         card_id: int,
         *,
+        reads: _MatchReads,
         bulk_skips: _FieldRuleBulkSkips | None = None,
     ) -> FieldRuleMatch | None:
         numeric_text = _numeric_field_text(field_value)
@@ -473,7 +515,7 @@ class DesiredRetentionMatcher:
 
         if rule.field_value_mode == "relative":
             top_percentile = self._top_percentile_for_value(
-                collection, value, rule, index, card_id
+                collection, value, rule, index, card_id, reads
             )
             if top_percentile is None:
                 return None
@@ -483,8 +525,12 @@ class DesiredRetentionMatcher:
             match_value = value
             desired_retention_order = rule.relative_top_direction
 
-        numeric_thresholds = _numeric_thresholds(rule.thresholds)
-        minimum_threshold = _minimum_retention_threshold(rule)
+        if index not in self._numeric_rule_cache:
+            self._numeric_rule_cache[index] = (
+                _numeric_thresholds(rule.thresholds),
+                _minimum_retention_threshold(rule),
+            )
+        numeric_thresholds, minimum_threshold = self._numeric_rule_cache[index]
         if rule.linear_between_thresholds:
             match = _linear_desired_retention_match(
                 match_value,
@@ -522,8 +568,9 @@ class DesiredRetentionMatcher:
         rule: FieldRule,
         index: int,
         card_id: int,
+        reads: _MatchReads,
     ) -> float | None:
-        values = self._relative_population_values(collection, rule, index, card_id)
+        values = self._relative_population_values(collection, rule, index, card_id, reads)
         if not values:
             return None
 
@@ -539,6 +586,7 @@ class DesiredRetentionMatcher:
         rule: FieldRule,
         index: int,
         card_id: int,
+        reads: _MatchReads,
     ) -> list[float] | None:
         cache_key = (id(collection), index)
         if cache_key in self._relative_population_cache:
@@ -560,7 +608,7 @@ class DesiredRetentionMatcher:
 
         values = sorted(
             _numeric_field_values_for_cards(
-                collection, card_ids, rule.note_type, rule.field
+                reads, card_ids, rule.note_type, rule.field
             )
         )
         self._relative_population_cache[cache_key] = values
@@ -580,6 +628,7 @@ class DesiredRetentionMatcher:
         return values
 
     def clear_cache(self) -> None:
+        self._numeric_rule_cache.clear()
         self._relative_population_cache.clear()
         self._field_rule_search_cache.clear()
 
@@ -625,7 +674,7 @@ def _negated_query(query: str) -> str:
 
 
 def _numeric_field_values_for_cards(
-    collection: SearchCollection,
+    reads: _MatchReads,
     card_ids: Sequence[int],
     note_type: str,
     field: str,
@@ -634,7 +683,7 @@ def _numeric_field_values_for_cards(
     seen_notes: set[tuple[str, int]] = set()
     for card_id in card_ids:
         try:
-            note = collection.get_card(card_id).note()
+            note = reads.note_for_card_id(card_id)
         except Exception:
             continue
 

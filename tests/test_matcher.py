@@ -5,6 +5,7 @@ import logging
 import pytest
 
 from dynamic_desired_retention.config import FieldRule, FieldThreshold, GradeRule, Rule
+from dynamic_desired_retention import matcher as matcher_module
 from dynamic_desired_retention.matcher import DesiredRetentionMatcher
 
 
@@ -60,6 +61,121 @@ class FakeCard:
 
     def note(self) -> FakeNote:
         return self._note
+
+
+def test_bulk_relative_rules_share_note_reads_and_discard_them_afterward() -> None:
+    loads: list[int] = []
+    notes = {
+        10: FakeNote(10, "Japanese", {"Frequency": "10"}),
+        20: FakeNote(20, "Japanese", {"Frequency": "20"}),
+    }
+
+    class CountingCard(FakeCard):
+        def __init__(self, card_id: int, note_id: int) -> None:
+            super().__init__(card_id)
+            self.nid = note_id
+
+        def note(self) -> FakeNote:
+            loads.append(self.nid)
+            return notes[self.nid]
+
+    class CountingCollection(FakeCollection):
+        def get_card(self, card_id: int) -> FakeCard:
+            raise AssertionError("population should reuse supplied cards")
+
+    cards = [CountingCard(1, 10), CountingCard(2, 10), CountingCard(3, 20)]
+    collection = CountingCollection(
+        cards=cards,
+        search_results={'note:"Japanese"': [1, 2, 3]},
+    )
+    matcher = DesiredRetentionMatcher(
+        [],
+        [
+            FieldRule(
+                note_type="Japanese",
+                field="Frequency",
+                value_type="number",
+                field_value_mode="relative",
+                thresholds=[FieldThreshold("50", 0.9), FieldThreshold("100", 0.7)],
+            )
+        ],
+        logging.getLogger("test"),
+    )
+    matches = matcher.base_desired_retention_matches_for_cards(
+        collection=collection, cards=cards
+    )
+    assert [matches[c.id].desired_retention for c in cards] == [0.9, 0.9, 0.7]
+    assert sorted(loads) == [10, 20]
+
+    # A later call must not retain note objects from the previous evaluation.
+    notes[10] = FakeNote(10, "Japanese", {"Frequency": "30"})
+    loads.clear()
+    matcher.clear_cache()
+    matches = matcher.base_desired_retention_matches_for_cards(
+        collection=collection, cards=cards
+    )
+    assert [matches[c.id].desired_retention for c in cards] == [0.7, 0.7, 0.9]
+    assert sorted(loads) == [10, 20]
+
+
+def test_note_reads_are_fresh_between_calls_without_clearing_rule_caches() -> None:
+    rule = FieldRule(
+        note_type="Japanese",
+        field="Frequency",
+        value_type="number",
+        thresholds=[FieldThreshold("10", 0.9), FieldThreshold("20", 0.7)],
+    )
+    matcher = DesiredRetentionMatcher([], [rule], logging.getLogger("test"))
+    card = FakeCard(fields={"Frequency": "10"})
+    collection = FakeCollection(cards=[card])
+    assert (
+        matcher.base_desired_retention_match_for_card(
+            collection=collection, card=card
+        ).desired_retention
+        == 0.9
+    )
+    card._note = FakeNote(card.id, "Japanese", {"Frequency": "20"})
+    assert (
+        matcher.base_desired_retention_match_for_card(
+            collection=collection, card=card
+        ).desired_retention
+        == 0.7
+    )
+
+
+def test_numeric_thresholds_compile_once_per_rule_and_clear_with_cache(
+    monkeypatch,
+) -> None:
+    original = matcher_module._numeric_thresholds
+    calls = []
+
+    def compile_thresholds(thresholds):
+        calls.append(thresholds)
+        return original(thresholds)
+
+    monkeypatch.setattr(matcher_module, "_numeric_thresholds", compile_thresholds)
+    rule = FieldRule(
+        note_type="Japanese",
+        field="Frequency",
+        value_type="number",
+        thresholds=[FieldThreshold("20", 0.7), FieldThreshold("10", 0.9)],
+    )
+    matcher = DesiredRetentionMatcher([], [rule], logging.getLogger("test"))
+    cards = [FakeCard(card_id=i, fields={"Frequency": "10"}) for i in range(3)]
+    collection = FakeCollection(cards=cards)
+    for _ in range(2):
+        matches = matcher.base_desired_retention_matches_for_cards(
+            collection=collection, cards=cards
+        )
+        assert all(match.desired_retention == 0.9 for match in matches.values())
+    assert len(calls) == 1
+    rule.thresholds[:] = [FieldThreshold("10", 0.8)]
+    matcher.clear_cache()
+    matches = matcher.base_desired_retention_matches_for_cards(
+        collection=collection, cards=cards
+    )
+    assert all(match.desired_retention == 0.8 for match in matches.values())
+    assert len(calls) == 2
 
 
 def test_first_matching_rule_wins() -> None:

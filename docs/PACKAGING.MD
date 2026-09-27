@@ -13,6 +13,12 @@ that should not ship.
 
 The generated archive is ignored by git because it is build output.
 
+After verification and packaging, run `./copy_to_anki.sh` to synchronize the
+source runtime files into the local installed add-on at
+`~/Library/Application Support/Anki2/addons21/160848019`. The script stages only
+package files, removes stale runtime files, and preserves Anki's `meta.json`
+and `user_files/`. Fully quit and reopen Anki to load the updated modules.
+
 Before publishing an update, run the test suite's previous-release persisted
 configuration regression case. Add-on updates preserve `meta.json`, so new
 code must continue to load missing newer keys with safe defaults. Optional Anki

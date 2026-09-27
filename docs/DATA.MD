@@ -359,6 +359,14 @@ reads note data. It does not create, update, or delete collection data.
 Current Anki builds are read through the `note_type()` API. The older
 deprecated `model()` API is not used.
 
+Within one matching call, card and note objects are shared between field-rule
+checks and relative-population reads. Supplied cards are reused, and sibling
+cards share their note read. These objects are discarded after the call so
+later evaluations can read current note data. Numeric thresholds are converted
+and sorted once per rule for the matcher cache lifetime; `clear_cache()` clears
+them along with search and population caches, and config reload creates a new
+matcher.
+
 If a configured field is missing or empty, a numeric field cannot be parsed as
 a number, or no threshold matches, the field rule is treated as a non-match.
 Numeric fields are parsed from their visible text, so simple HTML formatting
