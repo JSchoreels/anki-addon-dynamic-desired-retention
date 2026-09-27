@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from logging import Logger
-from typing import Protocol
+from typing import Any, Protocol
 
 from .config import FieldRule, FieldThreshold, GradeRule, Rule
 from .grade_rules import Grade, apply_grade_rule
@@ -79,6 +79,18 @@ class _FieldTextParser(HTMLParser):
             self.parts.append(text)
 
 
+@dataclass(frozen=True)
+class _NoteField:
+    note_key: tuple[str, int]
+    # None when the note type has no such field.
+    value: str | None
+
+
+_NOT_PREFETCHED: Any = object()
+# The card's note is unavailable or has another note type.
+_NOT_MATCHED: Any = object()
+
+
 class _MatchReads:
     """Share reads within one evaluation, never across collection changes."""
 
@@ -87,6 +99,34 @@ class _MatchReads:
         self.cards = {card.id: card for card in cards}
         self.card_notes: dict[int, object] = {}
         self.notes: dict[tuple[str, int], object] = {}
+        # (note type, field) -> card id -> field, or None for other note types.
+        self.fields: dict[tuple[str, str], dict[int, _NoteField | None]] = {}
+
+    def prefetch_fields(
+        self, card_ids: Sequence[int] | set[int], note_type: str, field: str
+    ) -> None:
+        """Read one field for many cards in a single query when possible.
+
+        Loading each note separately costs a backend call per card and copies
+        every field, which dominates bulk matching on large decks.
+        """
+
+        fields = self.fields.setdefault((note_type, field), {})
+        missing = [card_id for card_id in card_ids if card_id not in fields]
+        if not missing:
+            return
+        read = _bulk_note_fields(self.collection, missing, note_type, field)
+        if read is None:
+            return
+        for card_id in missing:
+            fields[card_id] = read.get(card_id)
+
+    def prefetched_field(
+        self, card_id: int, note_type: str, field: str
+    ) -> _NoteField | None:
+        """The prefetched field, None for another note type, or _NOT_PREFETCHED."""
+
+        return self.fields.get((note_type, field), {}).get(card_id, _NOT_PREFETCHED)
 
     def note(self, card: Card) -> object:
         if card.id in self.card_notes:
@@ -199,7 +239,7 @@ class DesiredRetentionMatcher:
         reads = _MatchReads(collection, [card])
         for index, rule in enumerate(self._field_rules):
             match = self._match_field_rule(
-                collection, card, rule, index, reads=reads
+                collection, card.id, rule, index, reads=reads
             )
             if match is not None:
                 self._logger.debug(
@@ -239,10 +279,30 @@ class DesiredRetentionMatcher:
         collection: SearchCollection,
         cards: Sequence[Card],
     ) -> dict[int, DesiredRetentionMatch]:
-        reads = _MatchReads(collection, cards)
+        return self._base_desired_retention_matches(
+            collection, _MatchReads(collection, cards), [card.id for card in cards]
+        )
+
+    def base_desired_retention_matches_for_card_ids(
+        self,
+        *,
+        collection: SearchCollection,
+        card_ids: Sequence[int],
+    ) -> dict[int, DesiredRetentionMatch]:
+        """Match cards without loading them; notes are read only as needed."""
+
+        return self._base_desired_retention_matches(
+            collection, _MatchReads(collection, []), card_ids
+        )
+
+    def _base_desired_retention_matches(
+        self,
+        collection: SearchCollection,
+        reads: _MatchReads,
+        card_ids: Sequence[int],
+    ) -> dict[int, DesiredRetentionMatch]:
         matches: dict[int, DesiredRetentionMatch] = {}
-        cards_by_id = reads.cards
-        unmatched_card_ids = set(cards_by_id)
+        unmatched_card_ids = set(card_ids)
 
         for index, rule in enumerate(self._rules):
             matching_card_ids = self._rule_matching_card_ids(collection, rule, index)
@@ -271,10 +331,11 @@ class DesiredRetentionMatcher:
         for index, rule in enumerate(self._field_rules):
             matched_count = 0
             bulk_skips = _FieldRuleBulkSkips([], [])
+            reads.prefetch_fields(unmatched_card_ids, rule.note_type, rule.field)
             for card_id in list(unmatched_card_ids):
                 field_match = self._match_field_rule(
                     collection,
-                    cards_by_id[card_id],
+                    card_id,
                     rule,
                     index,
                     reads=reads,
@@ -349,7 +410,7 @@ class DesiredRetentionMatcher:
     def _match_field_rule(
         self,
         collection: SearchCollection,
-        card: Card,
+        card_id: int,
         rule: FieldRule,
         index: int,
         *,
@@ -357,46 +418,29 @@ class DesiredRetentionMatcher:
         bulk_skips: _FieldRuleBulkSkips | None = None,
     ) -> FieldRuleMatch | None:
         if rule.scope_query and not self._matches_field_rule_scope(
-            collection, card.id, rule, index
+            collection, card_id, rule, index
         ):
             return None
 
         if rule.filter_query and self._matches_field_rule_exclusion(
-            collection, card.id, rule, index
+            collection, card_id, rule, index
         ):
             return None
 
-        try:
-            note = reads.note(card)
-        except Exception:
-            self._logger.exception(
-                "field rule %s note read failed for card %s", index, card.id
-            )
+        prefetched = reads.prefetched_field(card_id, rule.note_type, rule.field)
+        if prefetched is None:
             return None
-
-        if note is None:
-            self._logger.debug(
-                "field rule %s skipped card %s: note unavailable", index, card.id
-            )
-            return None
-
-        try:
-            note_type_name = _note_type_name(note)
-        except Exception:
-            self._logger.exception(
-                "field rule %s note type read failed for card %s", index, card.id
-            )
-            return None
-
-        if note_type_name != rule.note_type:
-            return None
-
-        field_value = _note_field_value(note, rule.field)
+        if prefetched is not _NOT_PREFETCHED:
+            field_value = prefetched.value
+        else:
+            field_value = self._read_note_field_value(card_id, rule, index, reads)
+            if field_value is _NOT_MATCHED:
+                return None
         if field_value is None:
             self._logger.debug(
                 "field rule %s skipped card %s: field %s unavailable",
                 index,
-                card.id,
+                card_id,
                 rule.field,
             )
             return None
@@ -409,10 +453,42 @@ class DesiredRetentionMatcher:
             field_value,
             rule,
             index,
-            card.id,
+            card_id,
             reads=reads,
             bulk_skips=bulk_skips,
         )
+
+    def _read_note_field_value(
+        self, card_id: int, rule: FieldRule, index: int, reads: _MatchReads
+    ) -> Any:
+        """The card's field value read through its note, or _NOT_MATCHED."""
+
+        try:
+            note = reads.note_for_card_id(card_id)
+        except Exception:
+            self._logger.exception(
+                "field rule %s note read failed for card %s", index, card_id
+            )
+            return _NOT_MATCHED
+
+        if note is None:
+            self._logger.debug(
+                "field rule %s skipped card %s: note unavailable", index, card_id
+            )
+            return _NOT_MATCHED
+
+        try:
+            note_type_name = _note_type_name(note)
+        except Exception:
+            self._logger.exception(
+                "field rule %s note type read failed for card %s", index, card_id
+            )
+            return _NOT_MATCHED
+
+        if note_type_name != rule.note_type:
+            return _NOT_MATCHED
+
+        return _note_field_value(note, rule.field)
 
     def _matches_field_rule_scope(
         self,
@@ -681,21 +757,29 @@ def _numeric_field_values_for_cards(
 ) -> list[float]:
     values: list[float] = []
     seen_notes: set[tuple[str, int]] = set()
+    reads.prefetch_fields(card_ids, note_type, field)
     for card_id in card_ids:
-        try:
-            note = reads.note_for_card_id(card_id)
-        except Exception:
+        prefetched = reads.prefetched_field(card_id, note_type, field)
+        if prefetched is None:
             continue
+        if prefetched is not _NOT_PREFETCHED:
+            note_identity = prefetched.note_key
+            field_value = prefetched.value
+        else:
+            try:
+                note = reads.note_for_card_id(card_id)
+            except Exception:
+                continue
+            note_identity = _note_identity(note)
+            if _note_type_name(note) != note_type:
+                seen_notes.add(note_identity)
+                continue
+            field_value = _note_field_value(note, field)
 
-        note_identity = _note_identity(note)
         if note_identity in seen_notes:
             continue
         seen_notes.add(note_identity)
 
-        if _note_type_name(note) != note_type:
-            continue
-
-        field_value = _note_field_value(note, field)
         if field_value is None:
             continue
 
@@ -707,6 +791,56 @@ def _numeric_field_values_for_cards(
         except ValueError:
             continue
     return values
+
+
+def _bulk_note_fields(
+    collection: object,
+    card_ids: Sequence[int],
+    note_type: str,
+    field: str,
+) -> dict[int, _NoteField] | None:
+    """Read one field of each card's note, keyed by card id.
+
+    Only cards whose note has the named note type are included. Returns None
+    when the collection has no database access, so callers read notes instead.
+    """
+
+    db = getattr(collection, "db", None)
+    models = getattr(collection, "models", None)
+    if db is None or models is None:
+        return None
+    try:
+        ids = "(" + ",".join(str(int(card_id)) for card_id in card_ids) + ")"
+        fields: dict[int, _NoteField] = {}
+        for entry in models.all_names_and_ids():
+            if entry.name != note_type:
+                continue
+            field_ords = [
+                note_field["ord"]
+                for note_field in models.get(entry.id)["flds"]
+                if note_field["name"] == field
+            ]
+            if field_ords:
+                value_sql, args = "field_at_index(n.flds, ?)", [field_ords[0]]
+            else:
+                value_sql, args = "null", []
+            # CROSS JOIN keeps cards as the outer loop; SQLite otherwise scans
+            # the note type's notes first, which took 5s instead of 0.1s for
+            # 12,000 cards.
+            for card_id, note_id, value in db.all(
+                f"select c.id, c.nid, {value_sql} from cards c "
+                "cross join notes n on n.id = c.nid "
+                f"where n.mid = ? and c.id in {ids}",
+                *args,
+                entry.id,
+            ):
+                fields[card_id] = _NoteField(
+                    ("note", note_id),
+                    None if value is None else str(value).strip(),
+                )
+        return fields
+    except Exception:
+        return None
 
 
 def _note_identity(note: object) -> tuple[str, int]:

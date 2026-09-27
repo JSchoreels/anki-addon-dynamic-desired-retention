@@ -23,7 +23,7 @@ from .grade_state_adjuster import (
     apply_grade_rules_to_scheduling_states,
     apply_interval_bounds_to_scheduling_states,
 )
-from .matcher import DesiredRetentionMatcher
+from .matcher import DesiredRetentionMatch, DesiredRetentionMatcher
 from .native_scheduler import (
     apply_grade_rules_with_scheduler_states,
     core_dynamic_desired_retention_enabled,
@@ -152,22 +152,55 @@ class DynamicDesiredRetentionAddon:
             collection=collection,
             cards=cards,
         )
+        return self._effective_desired_retention_infos(
+            [card.id for card in cards],
+            base_matches,
+            current_desired_retentions,
+            answer_grades,
+        )
+
+    def effective_desired_retention_info_for_card_ids(
+        self,
+        *,
+        collection: Any,
+        card_ids: Sequence[int],
+        current_desired_retentions: Mapping[int, float | None],
+        answer_grades: Mapping[int, Grade | None] | None = None,
+    ) -> dict[int, EffectiveDesiredRetention]:
+        base_matches = self._matcher.base_desired_retention_matches_for_card_ids(
+            collection=collection,
+            card_ids=card_ids,
+        )
+        return self._effective_desired_retention_infos(
+            card_ids,
+            base_matches,
+            current_desired_retentions,
+            answer_grades,
+        )
+
+    def _effective_desired_retention_infos(
+        self,
+        card_ids: Sequence[int],
+        base_matches: Mapping[int, DesiredRetentionMatch],
+        current_desired_retentions: Mapping[int, float | None],
+        answer_grades: Mapping[int, Grade | None] | None,
+    ) -> dict[int, EffectiveDesiredRetention]:
         answer_grades = answer_grades or {}
         results: dict[int, EffectiveDesiredRetention] = {}
-        for card in cards:
-            base_match = base_matches.get(card.id)
+        for card_id in card_ids:
+            base_match = base_matches.get(card_id)
             desired_retention = (
                 base_match.desired_retention
                 if base_match is not None
-                else current_desired_retentions.get(card.id)
+                else current_desired_retentions.get(card_id)
             )
             adjusted_desired_retention = apply_grade_rule(
                 desired_retention=desired_retention,
-                grade=answer_grades.get(card.id),
+                grade=answer_grades.get(card_id),
                 grade_rules=self._grade_rules,
                 logger=self._logger,
             )
-            results[card.id] = EffectiveDesiredRetention(
+            results[card_id] = EffectiveDesiredRetention(
                 desired_retention=adjusted_desired_retention,
                 minimum_interval=(
                     base_match.minimum_interval if base_match is not None else None

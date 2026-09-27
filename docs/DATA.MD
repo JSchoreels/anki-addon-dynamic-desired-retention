@@ -469,3 +469,16 @@ searches, field-rule exclusion searches, and relative percentile populations are
 resolved once per rule for the batch instead of once per card. The bulk API is
 read-only and returns the same desired-retention and interval-bound shape as
 `effective_desired_retention_info()`.
+
+Callers that only have card ids, such as the RWKV scheduler scoring a deck,
+should call `dynamic_desired_retention.effective_desired_retention_info_for_card_ids()`
+with `card_ids` instead of `cards`. It returns the same results without the
+caller loading each card. Card ids that no longer exist keep their base desired
+retention. If an older provider lacks this entry point, the API loads the cards
+and uses the card-based bulk call.
+
+Bulk evaluation reads each field rule's field for the whole batch with one
+read-only SQL query per matching note type, using Anki's `field_at_index()`
+SQL function, instead of loading every note. Only that field is copied out of
+the collection, which matters for note types with large fields. Collections
+without database access, such as test doubles, fall back to reading notes.

@@ -579,6 +579,39 @@ def test_addon_bulk_effective_desired_retention_info() -> None:
     assert results[123].minimum_interval == 2
 
 
+def test_addon_card_id_effective_desired_retention_info() -> None:
+    logger = logging.getLogger("test")
+    addon = DynamicDesiredRetentionAddon(module="test", logger=logger)
+    addon._matcher = DesiredRetentionMatcher(
+        [],
+        [
+            FieldRule(
+                note_type="Japanese",
+                field="Frequency",
+                value_type="number",
+                thresholds=[FieldThreshold("1000", 0.9, minimum_interval=2)],
+            )
+        ],
+        logger,
+    )
+
+    class CardCollection(FakeCollection):
+        def get_card(self, card_id: int) -> FakeCard:
+            if card_id != 123:
+                raise LookupError(f"card {card_id} was deleted")
+            return FakeCard()
+
+    results = addon.effective_desired_retention_info_for_card_ids(
+        collection=CardCollection(),
+        card_ids=[123, 456],
+        current_desired_retentions={123: 0.7, 456: 0.8},
+    )
+
+    assert results[123].desired_retention == 0.9
+    assert results[123].minimum_interval == 2
+    assert results[456].desired_retention == 0.8
+
+
 def _states_with_again_review() -> SchedulingStates:
     states = SchedulingStates()
     states.again.normal.review.scheduled_days = 4

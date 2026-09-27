@@ -1215,3 +1215,90 @@ def test_bulk_numeric_field_rule_aggregates_invalid_value_logs(
         "field rule 0 skipped 1 cards in bulk: field Frequency value is not "
         "numeric; sample_card_ids=[3]"
     ) in caplog.text
+
+
+def _add_note_type(col, name: str, fields: list[str]) -> dict:
+    models = col.models
+    note_type = models.new(name)
+    for field in fields:
+        models.add_field(note_type, models.new_field(field))
+    template = models.new_template("Card 1")
+    template["qfmt"] = "{{%s}}" % fields[0]
+    template["afmt"] = "{{%s}}" % fields[0]
+    models.add_template(note_type, template)
+    models.add(note_type)
+    return models.by_name(name)
+
+
+def test_card_id_matching_reads_fields_in_bulk_with_note_read_results(
+    tmp_path,
+) -> None:
+    collection_module = pytest.importorskip("anki.collection")
+    col = collection_module.Collection(str(tmp_path / "collection.anki2"))
+    try:
+        japanese = _add_note_type(col, "Japanese", ["Front", "Frequency"])
+        # The same field name at another position must not be read.
+        other = _add_note_type(col, "Other", ["Frequency", "Front"])
+        for note_type, values in [
+            (japanese, ["10", " 20 ", "", "abc", "<b>30</b>", "5000"]),
+            (other, ["1", "2"]),
+        ]:
+            for value in values:
+                note = col.new_note(note_type)
+                note["Front"] = "front"
+                note["Frequency"] = value
+                col.add_note(note, 1)
+        card_ids = list(col.find_cards("", order=False))
+        rules = [
+            FieldRule(
+                note_type="Japanese",
+                field="Frequency",
+                value_type="text",
+                thresholds=[FieldThreshold("abc", 0.6)],
+            ),
+            FieldRule(
+                note_type="Japanese",
+                field="Frequency",
+                value_type="number",
+                field_value_mode="relative",
+                thresholds=[FieldThreshold("50", 0.9), FieldThreshold("100", 0.7)],
+            ),
+        ]
+
+        class NoteReadsOnly:
+            """The collection without database access, forcing note reads."""
+
+            def __init__(self) -> None:
+                self.card_loads = 0
+
+            def build_search_string(self, *nodes: str, joiner: str = "AND") -> str:
+                return col.build_search_string(*nodes, joiner=joiner)
+
+            def find_cards(self, query: str, order: bool = False):
+                return col.find_cards(query, order=order)
+
+            def get_card(self, card_id: int):
+                self.card_loads += 1
+                return col.get_card(card_id)
+
+        class CountingCollection(NoteReadsOnly):
+            db = col.db
+            models = col.models
+
+        bulk_collection = CountingCollection()
+        bulk = DesiredRetentionMatcher(
+            [], rules, logging.getLogger("test")
+        ).base_desired_retention_matches_for_card_ids(
+            collection=bulk_collection, card_ids=card_ids
+        )
+        note_reads = DesiredRetentionMatcher(
+            [], rules, logging.getLogger("test")
+        ).base_desired_retention_matches_for_card_ids(
+            collection=NoteReadsOnly(), card_ids=card_ids
+        )
+
+        assert bulk == note_reads
+        assert sorted(match.desired_retention for match in bulk.values()) == [0.6, 0.7, 0.7, 0.7, 0.9]
+        assert bulk_collection.card_loads == 0
+    finally:
+        col.close()

@@ -40,6 +40,15 @@ class DesiredRetentionProvider(Protocol):
         answer_grades: Mapping[int, str | None] | None = None,
     ) -> dict[int, EffectiveDesiredRetention]: ...
 
+    def effective_desired_retention_info_for_card_ids(
+        self,
+        *,
+        collection: Any,
+        card_ids: Sequence[int],
+        current_desired_retentions: Mapping[int, float | None],
+        answer_grades: Mapping[int, str | None] | None = None,
+    ) -> dict[int, EffectiveDesiredRetention]: ...
+
 
 _provider: DesiredRetentionProvider | None = None
 
@@ -127,3 +136,39 @@ def effective_desired_retention_info_for_cards(
         )
         for card in cards
     }
+
+
+def effective_desired_retention_info_for_card_ids(
+    *,
+    collection: Any,
+    card_ids: Sequence[int],
+    current_desired_retentions: Mapping[int, float | None],
+    answer_grades: Mapping[int, str | None] | None = None,
+) -> dict[int, EffectiveDesiredRetention]:
+    """Like effective_desired_retention_info_for_cards(), but takes card ids.
+
+    Callers that only know card ids avoid loading every card, and the provider
+    reads only the note fields its rules need.
+    """
+
+    if _provider is None:
+        return {
+            card_id: EffectiveDesiredRetention(current_desired_retentions.get(card_id))
+            for card_id in card_ids
+        }
+
+    info_fn = getattr(_provider, "effective_desired_retention_info_for_card_ids", None)
+    if callable(info_fn):
+        return info_fn(
+            collection=collection,
+            card_ids=card_ids,
+            current_desired_retentions=current_desired_retentions,
+            answer_grades=answer_grades,
+        )
+
+    return effective_desired_retention_info_for_cards(
+        collection=collection,
+        cards=[collection.get_card(card_id) for card_id in card_ids],
+        current_desired_retentions=current_desired_retentions,
+        answer_grades=answer_grades,
+    )

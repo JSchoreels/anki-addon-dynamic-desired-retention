@@ -3,6 +3,7 @@ from __future__ import annotations
 from .api import (
     effective_desired_retention,
     effective_desired_retention_info,
+    effective_desired_retention_info_for_card_ids,
     effective_desired_retention_info_for_cards,
 )
 from .config import (
@@ -24,6 +25,7 @@ __all__ = [
     "Rule",
     "effective_desired_retention",
     "effective_desired_retention_info",
+    "effective_desired_retention_info_for_card_ids",
     "effective_desired_retention_info_for_cards",
     "load_field_rules",
     "load_grade_rules",

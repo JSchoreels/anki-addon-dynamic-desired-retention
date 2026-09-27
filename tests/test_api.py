@@ -8,6 +8,7 @@ from dynamic_desired_retention.api import (
     EffectiveDesiredRetention,
     effective_desired_retention,
     effective_desired_retention_info,
+    effective_desired_retention_info_for_card_ids,
     effective_desired_retention_info_for_cards,
     set_desired_retention_provider,
 )
@@ -234,3 +235,52 @@ def test_addon_root_exposes_stable_import_alias() -> None:
             sys.modules["dynamic_desired_retention"] = previous_package
         if previous_api is not None:
             sys.modules["dynamic_desired_retention.api"] = previous_api
+
+
+def test_effective_desired_retention_info_for_card_ids_uses_provider_bulk() -> None:
+    class CardIdProvider(Provider):
+        def effective_desired_retention_info_for_card_ids(
+            self,
+            *,
+            collection,
+            card_ids,
+            current_desired_retentions,
+            answer_grades=None,
+        ):
+            return {
+                card_id: EffectiveDesiredRetention(desired_retention=0.8)
+                for card_id in card_ids
+            }
+
+    class NoCardLoads:
+        def get_card(self, card_id: int):
+            raise AssertionError("card ids are passed through")
+
+    set_desired_retention_provider(CardIdProvider())
+
+    assert effective_desired_retention_info_for_card_ids(
+        collection=NoCardLoads(),
+        card_ids=[1],
+        current_desired_retentions={1: 0.9},
+    ) == {1: EffectiveDesiredRetention(desired_retention=0.8)}
+
+
+def test_effective_desired_retention_info_for_card_ids_loads_cards_for_older_provider() -> None:
+    class CardCollection:
+        def get_card(self, card_id: int) -> Card:
+            assert card_id == 1
+            return Card()
+
+    set_desired_retention_provider(Provider())
+
+    assert effective_desired_retention_info_for_card_ids(
+        collection=CardCollection(),
+        card_ids=[1],
+        current_desired_retentions={1: 0.9},
+    ) == {
+        1: EffectiveDesiredRetention(
+            desired_retention=0.95,
+            minimum_interval=2,
+            maximum_interval=30,
+        )
+    }
