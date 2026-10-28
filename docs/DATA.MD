@@ -48,6 +48,7 @@ Expected config shape:
 
 ```json
 {
+  "cache_matches_during_review": true,
   "rules": [
     {
       "query": "Frequency<1000 note:Japanese",
@@ -472,10 +473,18 @@ read-only and returns the same desired-retention and interval-bound shape as
 
 Callers that only have card ids, such as the RWKV scheduler scoring a deck,
 should call `dynamic_desired_retention.effective_desired_retention_info_for_card_ids()`
-with `card_ids` instead of `cards`. It returns the same results without the
+with `card_ids` instead of `cards`. It uses the same result shape without the
 caller loading each card. Card ids that no longer exist keep their base desired
 retention. If an older provider lacks this entry point, the API loads the cards
 and uses the card-based bulk call.
+
+With `cache_matches_during_review` enabled (the default), bulk card-ID calls
+reuse each card's matched search or field rule for the current review session.
+New card IDs are evaluated on demand. Matches are discarded on review entry or
+exit and when the config reloads. State-dependent matches may therefore lag until
+the next session. The current base desired retention and any grade adjustment
+are still applied on every call, including for cards with no matching rule.
+Single-card and card-based bulk APIs do not use this session match cache.
 
 Bulk evaluation reads each field rule's field for the whole batch with one
 read-only SQL query per matching note type, using Anki's `field_at_index()`

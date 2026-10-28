@@ -8,9 +8,12 @@ from anki.scheduler_pb2 import SchedulingStates
 
 import dynamic_desired_retention.addon as addon_module
 from dynamic_desired_retention.addon import DynamicDesiredRetentionAddon
-from dynamic_desired_retention.grade_state_adjuster import _review_stability
 from dynamic_desired_retention.config import FieldRule, FieldThreshold, GradeRule, Rule
-from dynamic_desired_retention.matcher import DesiredRetentionMatcher
+from dynamic_desired_retention.grade_state_adjuster import _review_stability
+from dynamic_desired_retention.matcher import (
+    DesiredRetentionMatch,
+    DesiredRetentionMatcher,
+)
 
 
 class FakeDecks:
@@ -157,7 +160,9 @@ def test_addon_recomputes_answer_state_with_core_dynamic_dr() -> None:
     assert (123, 0.99) in reviewer.mw.col.sched.calls
 
 
-def test_addon_respects_absolute_grade_rule_with_core_dynamic_dr_and_field_rule() -> None:
+def test_addon_respects_absolute_grade_rule_with_core_dynamic_dr_and_field_rule() -> (
+    None
+):
     class DynamicAdrDecks:
         def config_dict_for_deck_id(self, deck_id: int) -> dict:
             return {
@@ -610,6 +615,150 @@ def test_addon_card_id_effective_desired_retention_info() -> None:
     assert results[123].desired_retention == 0.9
     assert results[123].minimum_interval == 2
     assert results[456].desired_retention == 0.8
+
+
+def test_bulk_matches_are_cached_only_for_the_current_review_session(
+    monkeypatch,
+) -> None:
+    collection = FakeCollection()
+    window = SimpleNamespace(col=collection, state="review")
+    monkeypatch.setattr(addon_module, "mw", window)
+    addon = DynamicDesiredRetentionAddon(
+        module="test", logger=logging.getLogger("test")
+    )
+    addon._cache_matches_during_review = True
+
+    class Matcher:
+        def __init__(self) -> None:
+            self.calls: list[list[int]] = []
+            self.matches = {1: DesiredRetentionMatch(0.6, "search", "first")}
+
+        def base_desired_retention_matches_for_card_ids(self, *, collection, card_ids):
+            assert collection is window.col
+            self.calls.append(list(card_ids))
+            return {cid: self.matches[cid] for cid in card_ids if cid in self.matches}
+
+        def base_desired_retention_match_for_card(self, *, collection, card):
+            return self.matches.get(card.id)
+
+    matcher = Matcher()
+    addon._matcher = matcher
+    first = addon.effective_desired_retention_info_for_card_ids(
+        collection=collection,
+        card_ids=[1, 2],
+        current_desired_retentions={1: 0.9, 2: 0.8},
+    )
+    assert (first[1].desired_retention, first[2].desired_retention) == (0.6, 0.8)
+    matcher.matches = {
+        1: DesiredRetentionMatch(0.4, "search", "changed"),
+        2: DesiredRetentionMatch(0.5, "search", "changed"),
+    }
+    cached = addon.effective_desired_retention_info_for_card_ids(
+        collection=collection,
+        card_ids=[1, 2],
+        current_desired_retentions={1: 0.9, 2: 0.85},
+    )
+    assert (cached[1].desired_retention, cached[2].desired_retention) == (0.6, 0.85)
+    assert matcher.calls == [[1, 2]]
+    matcher.matches[3] = DesiredRetentionMatch(0.7, "search", "new card")
+    added = addon.effective_desired_retention_info_for_card_ids(
+        collection=collection,
+        card_ids=[1, 2, 3],
+        current_desired_retentions={1: 0.9, 2: 0.8, 3: 0.9},
+    )
+    assert added[3].desired_retention == 0.7
+    assert matcher.calls == [[1, 2], [3]]
+    single = addon.effective_desired_retention_info(
+        collection=collection, card=SimpleNamespace(id=1), current_desired_retention=0.9
+    )
+    assert single.desired_retention == 0.4
+
+    addon._on_state_will_change("overview", "review")
+    addon._on_state_will_change("review", "overview")
+    refreshed = addon.effective_desired_retention_info_for_card_ids(
+        collection=collection,
+        card_ids=[1, 2],
+        current_desired_retentions={1: 0.9, 2: 0.8},
+    )
+    assert (refreshed[1].desired_retention, refreshed[2].desired_retention) == (
+        0.4,
+        0.5,
+    )
+    assert matcher.calls == [[1, 2], [3], [1, 2]]
+
+    addon._cache_matches_during_review = False
+    addon.effective_desired_retention_info_for_card_ids(
+        collection=collection, card_ids=[1], current_desired_retentions={1: 0.9}
+    )
+    assert matcher.calls == [[1, 2], [3], [1, 2], [1]]
+
+
+def test_in_flight_match_cannot_fill_the_next_session_cache(monkeypatch) -> None:
+    collection = FakeCollection()
+    monkeypatch.setattr(
+        addon_module, "mw", SimpleNamespace(col=collection, state="review")
+    )
+    addon = DynamicDesiredRetentionAddon(
+        module="test", logger=logging.getLogger("test")
+    )
+    addon._cache_matches_during_review = True
+
+    class Matcher:
+        def base_desired_retention_matches_for_card_ids(self, *, collection, card_ids):
+            addon._on_state_will_change("overview", "review")
+            return {1: DesiredRetentionMatch(0.6, "search", "old session")}
+
+    addon._matcher = Matcher()
+    addon.effective_desired_retention_info_for_card_ids(
+        collection=collection, card_ids=[1], current_desired_retentions={1: 0.9}
+    )
+    assert addon._review_matches == {}
+
+
+def test_reloading_config_applies_review_cache_setting_and_clears_matches(
+    monkeypatch,
+) -> None:
+    config = {"rules": [], "cache_matches_during_review": False}
+    manager = SimpleNamespace(getConfig=lambda module: config)
+    monkeypatch.setattr(addon_module, "mw", SimpleNamespace(addonManager=manager))
+    addon = DynamicDesiredRetentionAddon(
+        module="test", logger=logging.getLogger("test")
+    )
+    addon._review_matches[1] = DesiredRetentionMatch(0.6, "search", "old")
+    addon._reload_config()
+    assert not addon._cache_matches_during_review
+    assert addon._review_matches == {}
+
+    config.pop("cache_matches_during_review")
+    addon._reload_config()
+    assert addon._cache_matches_during_review
+
+
+def test_setup_registers_review_session_cache_reset(monkeypatch) -> None:
+    hooks = SimpleNamespace(
+        state_will_change=[],
+        reviewer_will_compute_desired_retention=[],
+        reviewer_will_update_scheduling_states=[],
+        reviewer_will_answer_card=[],
+        card_info_will_add_rows=[],
+    )
+    manager = SimpleNamespace(
+        getConfig=lambda module: {"rules": []},
+        setConfigUpdatedAction=lambda module, callback: None,
+    )
+    monkeypatch.setattr(addon_module, "gui_hooks", hooks)
+    monkeypatch.setattr(addon_module, "mw", SimpleNamespace(addonManager=manager))
+    monkeypatch.setattr(
+        addon_module, "set_desired_retention_provider", lambda provider: None
+    )
+    addon = DynamicDesiredRetentionAddon(
+        module="test", logger=logging.getLogger("test")
+    )
+    monkeypatch.setattr(addon, "_add_tools_menu_entry", lambda: None)
+    addon.setup()
+    addon._review_matches[1] = DesiredRetentionMatch(0.6, "search", "old session")
+    hooks.state_will_change[0]("review", "overview")
+    assert addon._review_matches == {}
 
 
 def _states_with_again_review() -> SchedulingStates:

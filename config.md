@@ -15,6 +15,12 @@ In the editor, `90`, `90%`, and `0.90` all mean 90%.
 The editor displays those values as `90`.
 When editing JSON directly, use decimal values: `0.9` means 90%.
 
+`cache_matches_during_review` defaults to `true`. Bulk rule matches are reused
+during a review session, so state-dependent searches may use an earlier match
+until review is left or rules are reloaded. Set it to `false` to recalculate
+bulk matches on every refresh. Single-card answer scheduling and Card Info
+continue to evaluate their rules separately.
+
 Use decimal desired retention values:
 
 ```json

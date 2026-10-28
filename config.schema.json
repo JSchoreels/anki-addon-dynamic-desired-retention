@@ -3,6 +3,9 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "cache_matches_during_review": {
+      "type": "boolean"
+    },
     "rules": {
       "type": "array",
       "items": {

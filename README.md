@@ -69,6 +69,14 @@ On Anki builds with RWKV-Instant integration, saving rules also invalidates
 RWKV's resolved targets and refreshes the current screen's due counts, so an
 Anki restart is not required.
 
+`cache_matches_during_review` defaults to `true` in the add-on config. It caches
+bulk rule matches during a review session, avoiding repeated full-collection
+searches when RWKV refreshes its queue. A card's cached match can become stale
+if a search rule depends on changing review state, such as stability. Matches
+are cleared when entering or leaving review and when rules are reloaded. Set
+the option to `false` to evaluate bulk rules on every refresh. Single-card
+answer scheduling and Card Info continue to evaluate their rules separately.
+
 Field rules can target exact text values, absolute numeric thresholds, or
 relative percentile thresholds such as `Top 10%`. Numeric field rules include a
 `Higher DR for` selector so lower field values, like low frequency, or higher

@@ -48,6 +48,8 @@ class DynamicDesiredRetentionAddon:
         self._grade_rules: list[GradeRule] = []
         self._field_rule_interval_bounds_enabled = False
         self._matcher = DesiredRetentionMatcher([], [], logger)
+        self._cache_matches_during_review = False
+        self._review_matches: dict[int, DesiredRetentionMatch | None] = {}
         self._rules_action: QAction | None = None
         self._local_rules_pending = False
 
@@ -64,6 +66,7 @@ class DynamicDesiredRetentionAddon:
             hook = getattr(gui_hooks, hook_name, None)
             if hook is not None:
                 hook.append(callback)
+        gui_hooks.state_will_change.append(self._on_state_will_change)
         gui_hooks.reviewer_will_compute_desired_retention.append(
             self.compute_desired_retention
         )
@@ -167,16 +170,43 @@ class DynamicDesiredRetentionAddon:
         current_desired_retentions: Mapping[int, float | None],
         answer_grades: Mapping[int, Grade | None] | None = None,
     ) -> dict[int, EffectiveDesiredRetention]:
-        base_matches = self._matcher.base_desired_retention_matches_for_card_ids(
-            collection=collection,
-            card_ids=card_ids,
-        )
+        base_matches = self._base_matches_for_card_ids(collection, card_ids)
         return self._effective_desired_retention_infos(
             card_ids,
             base_matches,
             current_desired_retentions,
             answer_grades,
         )
+
+    def _base_matches_for_card_ids(
+        self, collection: Any, card_ids: Sequence[int]
+    ) -> dict[int, DesiredRetentionMatch]:
+        if not (
+            self._cache_matches_during_review
+            and mw is not None
+            and getattr(mw, "col", None) is collection
+            and getattr(mw, "state", None) == "review"
+        ):
+            return self._matcher.base_desired_retention_matches_for_card_ids(
+                collection=collection, card_ids=card_ids
+            )
+
+        # Keep a reference to this session's cache: an in-flight calculation
+        # cannot populate a new session's cache after a state/config change.
+        cached = self._review_matches
+        missing = list(dict.fromkeys(cid for cid in card_ids if cid not in cached))
+        if missing:
+            matches = self._matcher.base_desired_retention_matches_for_card_ids(
+                collection=collection, card_ids=missing
+            )
+            cached.update({cid: matches.get(cid) for cid in missing})
+        return {
+            cid: match for cid in card_ids if (match := cached.get(cid)) is not None
+        }
+
+    def _on_state_will_change(self, new_state: str, old_state: str) -> None:
+        if (new_state == "review") != (old_state == "review"):
+            self._review_matches = {}
 
     def _effective_desired_retention_infos(
         self,
@@ -444,6 +474,12 @@ class DynamicDesiredRetentionAddon:
 
     def _reload_config(self, override: dict[str, Any] | None = None) -> None:
         config = override if override is not None else self._local_config()
+        self._cache_matches_during_review = (
+            config.get("cache_matches_during_review", True) is True
+            if isinstance(config, dict)
+            else True
+        )
+        self._review_matches = {}
         self._rules = load_rules(config, self._logger)
         self._field_rules = load_field_rules(config, self._logger)
         self._grade_rules = load_grade_rules(config, self._logger)

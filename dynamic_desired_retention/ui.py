@@ -197,9 +197,9 @@ class RulesTableDialog(QDialog):
             QMessageBox.warning(self, "Dynamic Desired Retention", str(exc))
             return
 
-        self._addon_manager.writeConfig(
-            self._module, config_from_rules(rules, field_rules, grade_rules)
-        )
+        config = self._addon_manager.getConfig(self._module) or {}
+        config.update(config_from_rules(rules, field_rules, grade_rules))
+        self._addon_manager.writeConfig(self._module, config)
         self._logger.info(
             "saved %s search rules, %s field rules and %s grade rules",
             len(rules),

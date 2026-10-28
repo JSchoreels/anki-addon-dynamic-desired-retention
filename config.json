@@ -1,4 +1,5 @@
 {
   "rules": [],
-  "grade_rules": []
+  "grade_rules": [],
+  "cache_matches_during_review": true
 }
