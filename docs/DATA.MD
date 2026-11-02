@@ -200,6 +200,13 @@ answer-button review state instead of feeding that value back through the ADR
 mapping for the same grade. Field-rule interval bounds are applied after this
 grade-specific interval update.
 
+With a compatible RWKV-Curve build, configured grade rules instead supply their
+final targets to RWKV before it predicts the answer intervals. Unconfigured
+grades retain their existing targets, and the add-on does not replace Curve's
+intervals with FSRS calculations. Field-rule interval bounds still apply after
+the Curve prediction. When Curve is unavailable and Anki falls back to FSRS, the
+add-on applies its ordinary FSRS grade-rule handling.
+
 ## Add-on Config Update
 
 `Tools > FSRS Dynamic Desired Retention Table` opens an editor with separate tabs for
@@ -452,6 +459,11 @@ and returns either the matching rule value or the incoming base value.
 This API does not update cards or config. Callers that reschedule or otherwise
 write card data remain responsible for persisting the returned desired retention
 when that is part of their workflow.
+
+The `review_grade_retentions(current_desired_retention=...)` API returns only
+configured grade targets. It adjusts the supplied base without repeating card
+matching, and omits relative rules when that base is unavailable. RWKV uses
+this mapping to keep unconfigured native Dynamic DR targets unchanged.
 
 Add-ons that need field-rule interval bounds can call
 `dynamic_desired_retention.effective_desired_retention_info()` with the same

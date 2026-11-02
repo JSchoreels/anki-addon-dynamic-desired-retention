@@ -13,6 +13,10 @@ class EffectiveDesiredRetention:
 
 
 class DesiredRetentionProvider(Protocol):
+    def review_grade_retentions(
+        self, *, current_desired_retention: float | None
+    ) -> dict[str, float]: ...
+
     def effective_desired_retention(
         self,
         *,
@@ -56,6 +60,18 @@ _provider: DesiredRetentionProvider | None = None
 def set_desired_retention_provider(provider: DesiredRetentionProvider | None) -> None:
     global _provider
     _provider = provider
+
+
+def review_grade_retentions(
+    *, current_desired_retention: float | None
+) -> dict[str, float]:
+    """Return only configured, resolvable answer-grade targets."""
+    if _provider is None:
+        return {}
+    resolve = getattr(_provider, "review_grade_retentions", None)
+    if not callable(resolve):
+        return {}
+    return resolve(current_desired_retention=current_desired_retention)
 
 
 def effective_desired_retention(

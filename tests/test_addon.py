@@ -104,6 +104,124 @@ def test_addon_updates_answer_button_state_for_absolute_grade_rule() -> None:
     assert reviewer._v3.states.again.normal.review.scheduled_days == 1
 
 
+def test_rwkv_curve_keeps_its_intervals_and_stores_the_grade_target(
+    monkeypatch,
+) -> None:
+    addon = DynamicDesiredRetentionAddon(
+        module="test", logger=logging.getLogger("test")
+    )
+    addon._grade_rules = [GradeRule("easy", "absolute", 0.8)]
+    reviewer = FakeReviewer()
+    reviewer._desired_retention_override = 0.6
+    reviewer._desired_retention_override_is_final = False
+    for grade, days in (("again", 1), ("hard", 5), ("good", 10), ("easy", 20)):
+        state = getattr(reviewer._v3.states, grade).normal.review
+        state.scheduled_days = days
+        state.memory_state.stability = 10
+    monkeypatch.setattr(
+        aqt,
+        "rwkv_scheduler",
+        SimpleNamespace(
+            current_reviewer_curve_grade_retentions=lambda *_: {"easy": 0.8}
+        ),
+        raising=False,
+    )
+
+    updated = addon.update_scheduling_states(
+        reviewer._v3.states, reviewer, reviewer.card
+    )
+
+    assert [
+        getattr(updated, grade).normal.review.scheduled_days
+        for grade in ("again", "hard", "good", "easy")
+    ] == [1, 5, 10, 20]
+    addon.update_answer_desired_retention((True, 4), reviewer, reviewer.card)
+    assert reviewer._desired_retention_override == 0.8
+    assert reviewer._desired_retention_override_is_final is True
+
+
+def test_rwkv_curve_uses_applied_relative_target_without_a_review_override(
+    monkeypatch,
+) -> None:
+    addon = DynamicDesiredRetentionAddon(
+        module="test", logger=logging.getLogger("test")
+    )
+    addon._grade_rules = [GradeRule("easy", "relative", 0.5)]
+    reviewer = FakeReviewer()
+    reviewer._desired_retention_override_is_final = False
+    reviewer._v3.states.easy.normal.review.scheduled_days = 20
+    monkeypatch.setattr(
+        aqt,
+        "rwkv_scheduler",
+        SimpleNamespace(
+            current_reviewer_curve_grade_retentions=lambda *_: {"easy": 0.875}
+        ),
+        raising=False,
+    )
+
+    addon.update_scheduling_states(reviewer._v3.states, reviewer, reviewer.card)
+    addon.update_answer_desired_retention((True, 4), reviewer, reviewer.card)
+
+    assert reviewer._desired_retention_override == 0.875
+    assert reviewer._desired_retention_override_is_final is True
+
+
+def test_rwkv_curve_still_applies_field_interval_bounds(monkeypatch) -> None:
+    addon = DynamicDesiredRetentionAddon(
+        module="test", logger=logging.getLogger("test")
+    )
+    addon._grade_rules = [GradeRule("again", "absolute", 0.99)]
+    addon._field_rule_interval_bounds_enabled = True
+    addon._matcher = DesiredRetentionMatcher(
+        [],
+        [
+            FieldRule(
+                note_type="Japanese",
+                field="Frequency",
+                value_type="number",
+                thresholds=[FieldThreshold("1000", 0.9, minimum_interval=10)],
+            )
+        ],
+        logging.getLogger("test"),
+    )
+    reviewer = FakeReviewer()
+    reviewer._v3.states.good.normal.review.scheduled_days = 20
+    reviewer._v3.states.good.normal.review.memory_state.stability = 10
+    monkeypatch.setattr(
+        aqt,
+        "rwkv_scheduler",
+        SimpleNamespace(
+            current_reviewer_curve_grade_retentions=lambda *_: {"again": 0.99}
+        ),
+        raising=False,
+    )
+
+    updated = addon.update_scheduling_states(
+        reviewer._v3.states, reviewer, reviewer.card
+    )
+
+    assert updated.again.normal.review.scheduled_days == 10
+    assert updated.good.normal.review.scheduled_days == 20
+
+
+def test_rwkv_grade_retentions_only_include_resolved_grade_rules() -> None:
+    addon = DynamicDesiredRetentionAddon(
+        module="test", logger=logging.getLogger("test")
+    )
+    addon._grade_rules = [
+        GradeRule("again", "relative", 0.5),
+        GradeRule("easy", "absolute", 0.8),
+    ]
+
+    assert addon.review_grade_retentions(current_desired_retention=0.6) == {
+        "again": 0.8,
+        "easy": 0.8,
+    }
+    assert addon.review_grade_retentions(current_desired_retention=None) == {
+        "easy": 0.8
+    }
+
+
 def test_config_update_reloads_before_notifying_rwkv(monkeypatch) -> None:
     events: list[str] = []
     addon = DynamicDesiredRetentionAddon(

@@ -113,3 +113,5 @@ Grade rules are disabled by default. In the `Grade Rules` tab, each answer
 button can be left disabled, set to an absolute desired retention, or set to a
 relative signed percentage. Positive relative values move from the current
 review desired retention toward 100%; negative values move toward 0%.
+With a compatible Anki build, RWKV-Curve uses these grade targets directly;
+field-rule interval bounds still apply to the resulting answer intervals.

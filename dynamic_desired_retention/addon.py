@@ -110,6 +110,21 @@ class DynamicDesiredRetentionAddon:
             answer_grade=answer_grade,
         )
 
+    def review_grade_retentions(
+        self, *, current_desired_retention: float | None
+    ) -> dict[str, float]:
+        targets: dict[str, float] = {}
+        for rule in self._grade_rules:
+            target = apply_grade_rule(
+                desired_retention=current_desired_retention,
+                grade=rule.grade,
+                grade_rules=self._grade_rules,
+                logger=self._logger,
+            )
+            if target is not None:
+                targets[rule.grade] = target
+        return targets
+
     def effective_desired_retention_info(
         self,
         *,
@@ -274,7 +289,10 @@ class DynamicDesiredRetentionAddon:
             )
 
         changed = False
-        if self._grade_rules:
+        curve_grade_targets = _current_rwkv_curve_grade_retentions(reviewer, card)
+        if curve_grade_targets is not None:
+            applied_grade_targets.update(curve_grade_targets)
+        elif self._grade_rules:
             if core_dynamic_desired_retention_enabled(
                 collection=collection,
                 card=card,
@@ -337,32 +355,38 @@ class DynamicDesiredRetentionAddon:
         if collection is None:
             return answer
 
-        base_desired_retention = getattr(
-            reviewer, "_desired_retention_override", None
+        applied_card, applied_targets, applied_states = getattr(
+            reviewer, "_dynamic_dr_applied_grade_targets", (None, {}, {})
         )
-        if base_desired_retention is None:
-            base_desired_retention = self._matcher.base_desired_retention_for_card(
-                collection=collection,
-                card=card,
-                current_desired_retention=None,
+        desired_retention = (
+            applied_targets.get(grade) if applied_card == card.id else None
+        )
+        if desired_retention is None:
+            base_desired_retention = getattr(
+                reviewer, "_desired_retention_override", None
             )
+            if base_desired_retention is None:
+                base_desired_retention = self._matcher.base_desired_retention_for_card(
+                    collection=collection,
+                    card=card,
+                    current_desired_retention=None,
+                )
 
-        desired_retention = apply_grade_rule(
-            desired_retention=base_desired_retention,
-            grade=grade,
-            grade_rules=self._grade_rules,
-            logger=self._logger,
-        )
+            desired_retention = apply_grade_rule(
+                desired_retention=base_desired_retention,
+                grade=grade,
+                grade_rules=self._grade_rules,
+                logger=self._logger,
+            )
         if desired_retention is not None:
             reviewer._desired_retention_override = desired_retention
             # Mark a target final only when it was applied to this card's
             # scheduling state. Otherwise native Dynamic DR may still own it.
             if hasattr(reviewer, "_desired_retention_override_is_final"):
-                applied_card, applied_targets, applied_states = getattr(
-                    reviewer, "_dynamic_dr_applied_grade_targets", (None, {}, {})
-                )
                 states = getattr(getattr(reviewer, "_v3", None), "states", None)
-                serialize = getattr(getattr(states, grade, None), "SerializeToString", None)
+                serialize = getattr(
+                    getattr(states, grade, None), "SerializeToString", None
+                )
                 reviewer._desired_retention_override_is_final = (
                     applied_card == card.id
                     and applied_targets.get(grade) == desired_retention
@@ -527,6 +551,19 @@ class DynamicDesiredRetentionAddon:
 def setup() -> None:
     logger = AddonManager.get_logger(__name__)
     DynamicDesiredRetentionAddon(module=__name__, logger=logger).setup()
+
+
+def _current_rwkv_curve_grade_retentions(
+    reviewer: Any, card: Any
+) -> dict[str, float] | None:
+    try:
+        from aqt import rwkv_scheduler
+    except ImportError:
+        return None
+    resolve = getattr(rwkv_scheduler, "current_reviewer_curve_grade_retentions", None)
+    if not callable(resolve):
+        return None
+    return resolve(reviewer, card)
 
 
 def _notify_rwkv_dynamic_desired_retention_changed(logger: Logger) -> None:

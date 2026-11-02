@@ -5,6 +5,7 @@ from .api import (
     effective_desired_retention_info,
     effective_desired_retention_info_for_card_ids,
     effective_desired_retention_info_for_cards,
+    review_grade_retentions,
 )
 from .config import (
     FieldRule,
@@ -30,4 +31,5 @@ __all__ = [
     "load_field_rules",
     "load_grade_rules",
     "load_rules",
+    "review_grade_retentions",
 ]
