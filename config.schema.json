@@ -25,6 +25,25 @@
         }
       }
     },
+    "randomizer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.1
+        },
+        "max_factor": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 4
+        }
+      }
+    },
     "grade_rules": {
       "type": "array",
       "items": {

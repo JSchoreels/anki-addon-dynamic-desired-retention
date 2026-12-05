@@ -1,5 +1,10 @@
 {
   "rules": [],
   "grade_rules": [],
-  "cache_matches_during_review": true
+  "cache_matches_during_review": true,
+  "randomizer": {
+    "enabled": false,
+    "rate": 0.02,
+    "max_factor": 2.0
+  }
 }
