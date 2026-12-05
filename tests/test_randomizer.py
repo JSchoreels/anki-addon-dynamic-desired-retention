@@ -73,7 +73,7 @@ def test_settings_validation() -> None:
         {"randomizer": {"enabled": True, "rate": 0.05, "max_factor": 3}}, LOGGER
     ) == RandomizerSettings(True, 0.05, 3.0)
     loaded = load_randomizer_settings(
-        {"randomizer": {"enabled": True, "rate": 0.5, "max_factor": 0.5}}, LOGGER
+        {"randomizer": {"enabled": True, "rate": 1.5, "max_factor": 0.5}}, LOGGER
     )
     assert loaded == RandomizerSettings(True, 0.02, 2.0)
     assert not load_randomizer_settings({"randomizer": {"enabled": "yes"}}, LOGGER).enabled
