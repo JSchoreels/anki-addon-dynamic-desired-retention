@@ -1298,7 +1298,9 @@ def test_card_id_matching_reads_fields_in_bulk_with_note_read_results(
         )
 
         assert bulk == note_reads
-        assert sorted(match.desired_retention for match in bulk.values()) == [0.6, 0.7, 0.7, 0.7, 0.9]
+        # Percentiles count "<b>30</b>" as 30: 10 and 20 fall within the first
+        # half of the four numeric values, 30 and 5000 within the second.
+        assert sorted(match.desired_retention for match in bulk.values()) == [0.6, 0.7, 0.7, 0.9, 0.9]
         assert bulk_collection.card_loads == 0
     finally:
         col.close()
