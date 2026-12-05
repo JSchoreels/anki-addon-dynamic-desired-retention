@@ -36,6 +36,12 @@ from .synced_rules import (
     read_rules,
     write_rules,
 )
+from .randomizer import (
+    RandomizerSettings,
+    interval_factor,
+    load_randomizer_settings,
+    randomize,
+)
 from .ui import RulesTableDialog
 
 
@@ -47,6 +53,7 @@ class DynamicDesiredRetentionAddon:
         self._field_rules: list[FieldRule] = []
         self._grade_rules: list[GradeRule] = []
         self._field_rule_interval_bounds_enabled = False
+        self._randomizer = RandomizerSettings()
         self._matcher = DesiredRetentionMatcher([], [], logger)
         self._cache_matches_during_review = False
         self._review_matches: dict[int, DesiredRetentionMatch | None] = {}
@@ -89,10 +96,19 @@ class DynamicDesiredRetentionAddon:
     def compute_desired_retention(
         self, desired_retention: float | None, reviewer: Any, card: Any
     ) -> float | None:
-        return self.effective_desired_retention(
-            collection=reviewer.mw.col,
-            card=card,
-            current_desired_retention=desired_retention,
+        collection = reviewer.mw.col
+        # The card is about to be answered: its reps is still n, but RWKV-Instant
+        # and FSRS Helper score the same waiting period with reps n + 1.
+        return self._randomize(
+            collection,
+            card,
+            self._matcher.desired_retention_for_card(
+                collection=collection,
+                card=card,
+                current_desired_retention=desired_retention,
+                answer_grade=None,
+            ),
+            reps_offset=1,
         )
 
     def effective_desired_retention(
@@ -103,11 +119,15 @@ class DynamicDesiredRetentionAddon:
         current_desired_retention: float | None,
         answer_grade: Grade | None = None,
     ) -> float | None:
-        return self._matcher.desired_retention_for_card(
-            collection=collection,
-            card=card,
-            current_desired_retention=current_desired_retention,
-            answer_grade=answer_grade,
+        return self._randomize(
+            collection,
+            card,
+            self._matcher.desired_retention_for_card(
+                collection=collection,
+                card=card,
+                current_desired_retention=current_desired_retention,
+                answer_grade=answer_grade,
+            ),
         )
 
     def review_grade_retentions(
@@ -149,7 +169,9 @@ class DynamicDesiredRetentionAddon:
             logger=self._logger,
         )
         return EffectiveDesiredRetention(
-            desired_retention=adjusted_desired_retention,
+            desired_retention=self._randomize(
+                collection, card, adjusted_desired_retention
+            ),
             minimum_interval=(
                 base_match.minimum_interval if base_match is not None else None
             ),
@@ -171,6 +193,8 @@ class DynamicDesiredRetentionAddon:
             cards=cards,
         )
         return self._effective_desired_retention_infos(
+            collection,
+            {card.id: card for card in cards},
             [card.id for card in cards],
             base_matches,
             current_desired_retentions,
@@ -187,6 +211,8 @@ class DynamicDesiredRetentionAddon:
     ) -> dict[int, EffectiveDesiredRetention]:
         base_matches = self._base_matches_for_card_ids(collection, card_ids)
         return self._effective_desired_retention_infos(
+            collection,
+            self._randomizer_cards(collection, card_ids),
             card_ids,
             base_matches,
             current_desired_retentions,
@@ -223,8 +249,34 @@ class DynamicDesiredRetentionAddon:
         if (new_state == "review") != (old_state == "review"):
             self._review_matches = {}
 
+    def _randomizer_cards(
+        self, collection: Any, card_ids: Sequence[int]
+    ) -> dict[int, Any]:
+        """Read what the randomizer needs (reps, decks) in one query.
+
+        RWKV-Instant passes only card ids; without `reps` the randomizer would
+        skip every card it scores in bulk.
+        """
+        if not self._randomizer.enabled or not card_ids:
+            return {}
+        try:
+            ids = "(" + ",".join(str(int(card_id)) for card_id in card_ids) + ")"
+            return {
+                card_id: SimpleNamespace(id=card_id, reps=reps, did=did, odid=odid)
+                for card_id, reps, did, odid in collection.db.all(
+                    f"select id, reps, did, odid from cards where id in {ids}"
+                )
+            }
+        except Exception:
+            self._logger.warning(
+                "randomizer skipped: could not read card reps", exc_info=True
+            )
+            return {}
+
     def _effective_desired_retention_infos(
         self,
+        collection: Any,
+        cards_by_id: Mapping[int, Any],
         card_ids: Sequence[int],
         base_matches: Mapping[int, DesiredRetentionMatch],
         current_desired_retentions: Mapping[int, float | None],
@@ -245,6 +297,11 @@ class DynamicDesiredRetentionAddon:
                 grade_rules=self._grade_rules,
                 logger=self._logger,
             )
+            card = cards_by_id.get(card_id)
+            if card is not None:
+                adjusted_desired_retention = self._randomize(
+                    collection, card, adjusted_desired_retention
+                )
             results[card_id] = EffectiveDesiredRetention(
                 desired_retention=adjusted_desired_retention,
                 minimum_interval=(
@@ -255,6 +312,17 @@ class DynamicDesiredRetentionAddon:
                 ),
             )
         return results
+
+    def _randomize(
+        self, collection: Any, card: Any, retention: float | None, reps_offset: int = 0
+    ) -> float | None:
+        settings = self._randomizer
+        reps = card.reps + reps_offset if settings.enabled else 0
+        if not settings.enabled or interval_factor(card.id, reps, settings) is None:
+            return retention
+        if retention is None:
+            retention = _preset_retention(collection, card)
+        return randomize(retention, card, reps, settings, self._logger)
 
     def update_scheduling_states(self, states: Any, reviewer: Any, card: Any) -> Any:
         applied_grade_targets: dict[Grade, float] = {}
@@ -276,9 +344,8 @@ class DynamicDesiredRetentionAddon:
                 card=card,
             )
 
-        base_desired_retention = getattr(
-            reviewer, "_desired_retention_override", None
-        )
+        override = getattr(reviewer, "_desired_retention_override", None)
+        base_desired_retention = override
         if base_desired_retention is None and base_match is not None:
             base_desired_retention = base_match.desired_retention
         if base_desired_retention is None and self._grade_rules:
@@ -286,6 +353,10 @@ class DynamicDesiredRetentionAddon:
                 collection=collection,
                 card=card,
                 current_desired_retention=None,
+            )
+        if override is None:
+            base_desired_retention = self._randomize(
+                collection, card, base_desired_retention, reps_offset=1
             )
 
         changed = False
@@ -370,6 +441,9 @@ class DynamicDesiredRetentionAddon:
                     collection=collection,
                     card=card,
                     current_desired_retention=None,
+                )
+                base_desired_retention = self._randomize(
+                    collection, card, base_desired_retention, reps_offset=1
                 )
 
             desired_retention = apply_grade_rule(
@@ -507,6 +581,7 @@ class DynamicDesiredRetentionAddon:
         self._rules = load_rules(config, self._logger)
         self._field_rules = load_field_rules(config, self._logger)
         self._grade_rules = load_grade_rules(config, self._logger)
+        self._randomizer = load_randomizer_settings(config, self._logger)
         self._field_rule_interval_bounds_enabled = _field_rules_have_interval_bounds(
             self._field_rules
         )
@@ -583,6 +658,16 @@ def _notify_rwkv_dynamic_desired_retention_changed(logger: Logger) -> None:
         notify(mw)
     except Exception:
         logger.exception("failed to invalidate RWKV after Dynamic DR config update")
+
+
+def _preset_retention(collection: Any, card: Any) -> float | None:
+    try:
+        config = collection.decks.config_dict_for_deck_id(card.odid or card.did)
+        retention = config.get("desiredRetention")
+    except Exception:
+        return None
+    valid = isinstance(retention, (int, float)) and 0 < retention < 1
+    return float(retention) if valid else None
 
 
 def _field_rules_have_interval_bounds(field_rules: list[FieldRule]) -> bool:

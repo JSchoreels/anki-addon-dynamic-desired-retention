@@ -141,3 +141,34 @@ projected intervals before the workload is summed.
 
 When no rule matches, the add-on returns `null` to Anki's hook, and Anki uses the
 deck/preset desired retention.
+
+## Randomizer
+
+The randomizer is off by default. When enabled, a small random share of answers
+gets a randomized desired retention, so the next interval is multiplied by a
+random factor. This adds diversity to review data (for example to train
+models). It is configured in JSON only:
+
+```json
+{
+  "randomizer": {
+    "enabled": true,
+    "rate": 0.02,
+    "max_factor": 2.0
+  }
+}
+```
+
+`rate` is the share of answers that are randomized (`0` to `1`). A rate of `1`
+with a small `max_factor` behaves like a wider fuzz on every review; a low rate
+with a large `max_factor` gives few but strongly shifted reviews. `max_factor`
+(`1` to `4`) bounds the interval multiplier, drawn log-uniformly between
+`1/max_factor` and `max_factor`. The factor is converted to a desired retention
+with the FSRS-6 default forgetting curve, clamped to 50%-99%; this is
+approximate for other decays and for RWKV curves. When no rule matches, the deck
+preset desired retention is the starting point.
+
+The draw is a hash of the card id and its review count: it changes after each
+answer, stays the same while the card is shown (and re-scored), and follows the
+card through sync and undo without storing anything. The randomizer setting
+stays in the local add-on config and is not synced with the collection.
